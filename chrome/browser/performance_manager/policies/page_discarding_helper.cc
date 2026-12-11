@@ -4,6 +4,7 @@
 
 #include "chrome/browser/performance_manager/policies/page_discarding_helper.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -35,6 +36,17 @@ namespace {
 BASE_FEATURE(kSkipDiscardsDrivenByStaleSignal,
              "SkipDiscardDrivenByStaleSignal",
              base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE(kSgGuardedLargestTabDiscard,
+             "SgGuardedLargestTabDiscard",
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Keep the upstream recency choice when the memory estimate is absent or the
+// proposed improvement is small enough to be sampling noise.
+constexpr bool PreferHigherReclaim(uint64_t legacy_kib, uint64_t other_kib) {
+  return legacy_kib != 0 && other_kib > legacy_kib &&
+         other_kib - legacy_kib >= 64 * 1024;
+}
 
 const char kDescriberName[] = "PageDiscardingHelper";
 
@@ -163,6 +175,10 @@ PageDiscardingHelper::DiscardMultiplePagesImpl(
       DiscardEligibilityPolicy::GetFromGraph(GetOwningGraph());
   CHECK(eligiblity_policy, base::NotFatalUntil::M163);
 
+  const bool guarded_largest =
+      discard_reason == DiscardEligibilityPolicy::DiscardReason::URGENT &&
+      base::FeatureList::IsEnabled(kSgGuardedLargestTabDiscard);
+
   std::vector<PageNodeSortProxy> candidates;
   for (const PageNode* page_node : GetOwningGraph()->GetAllPageNodes()) {
     if (allowed_browser_context_ids.has_value() &&
@@ -180,6 +196,15 @@ PageDiscardingHelper::DiscardMultiplePagesImpl(
         !discard_protected_tabs) {
       continue;
     }
+    // This experiment never broadens upstream eligibility. LoadedIdle is not
+    // proof that a script has no active stream, so ordinary site exclusions
+    // are still important.
+    if (guarded_largest &&
+        (can_discard_result != CanDiscardResult::kEligible ||
+         page_node->IsVisible() || page_node->IsFocused() ||
+         page_node->GetLoadingState() != PageNode::LoadingState::kLoadedIdle)) {
+      continue;
+    }
     auto [is_visible, last_visibility_change_time] =
         page_node->GetVisibilityState();
     candidates.emplace_back(page_node->GetWeakPtr(), can_discard_result,
@@ -193,13 +218,26 @@ PageDiscardingHelper::DiscardMultiplePagesImpl(
   UMA_HISTOGRAM_COUNTS_100("Discarding.DiscardCandidatesCount",
                            candidates.size());
 
-  // Estimate the memory footprint of each candidate to determine when enough
-  // candidates have been discarded to reach the `reclaim_target`. This is not
-  // needed when there is no `reclaim_target`.
   NodeFootprintMap page_node_footprint;
-  if (reclaim_target) {
-    // Only compute the estimated memory footprint if needed.
+  if (reclaim_target || (guarded_largest && candidates.size() > 1)) {
     page_node_footprint = GetPageNodeFootprintEstimate(candidates);
+  }
+  if (guarded_largest && candidates.size() > 1) {
+    const auto legacy =
+        page_node_footprint.at(candidates.back().page_node().get()).InKiB();
+    auto best = candidates.end() - 1;
+    auto best_kib = legacy;
+    for (auto it = candidates.end() - 1; it != candidates.begin();) {
+      --it;
+      const auto footprint =
+          page_node_footprint.at(it->page_node().get()).InKiB();
+      if (footprint > best_kib && PreferHigherReclaim(legacy, footprint)) {
+        best = it;
+        best_kib = footprint;
+      }
+    }
+    // Promote just one candidate and preserve the remaining upstream order.
+    std::rotate(best, best + 1, candidates.end());
   }
 
   base::ByteSize total_reclaim;
@@ -217,6 +255,16 @@ PageDiscardingHelper::DiscardMultiplePagesImpl(
     }
 
     const PageNode* node = candidate.page_node().get();
+
+    if (guarded_largest &&
+        (node->IsVisible() || node->IsFocused() ||
+         node->GetLoadingState() != PageNode::LoadingState::kLoadedIdle ||
+         eligiblity_policy->CanDiscard(node, discard_reason,
+                                       ignore_recent_visibility) !=
+             CanDiscardResult::kEligible)) {
+      continue;
+    }
+
 
     std::optional<base::ByteSize> node_reclaim;
     if (reclaim_target) {
