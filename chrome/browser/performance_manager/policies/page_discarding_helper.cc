@@ -265,7 +265,6 @@ PageDiscardingHelper::DiscardMultiplePagesImpl(
       continue;
     }
 
-
     std::optional<base::ByteSize> node_reclaim;
     if (reclaim_target) {
       // TODO(crbug.com/40755583): Use the `estimated_memory_freed` obtained

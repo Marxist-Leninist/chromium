@@ -388,6 +388,100 @@ TEST_F(PageDiscardingHelperTest, SgGuardedLargestKeepsRecencyForSmallGain) {
                   .first_discard_time.has_value());
 }
 
+TEST_F(PageDiscardingHelperTest, SgGuardedLargestKeepsUnknownLegacyEstimate) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitFromCommandLine("SgGuardedLargestTabDiscard", "");
+  page_node()->SetLoadingState(PageNode::LoadingState::kLoadedIdle);
+  process_node()->set_resident_set(base::ByteSize(0));
+  auto other_process = CreateNode<ProcessNodeImpl>();
+  auto other_page = CreateNode<PageNodeImpl>();
+  auto other_frame =
+      CreateFrameNodeAutoId(other_process.get(), other_page.get());
+  testing::MakePageNodeDiscardable(other_page.get(), task_env());
+  other_page->SetLoadingState(PageNode::LoadingState::kLoadedIdle);
+  other_process->set_resident_set(base::MiB(512));
+
+  other_page->SetIsVisible(true);
+  AdvanceClock(base::Minutes(30));
+  other_page->SetIsVisible(false);
+  AdvanceClock(base::Minutes(30));
+
+  EXPECT_CALL(*discarder(), DiscardPageNodeImpl(other_page.get())).Times(0);
+  EXPECT_CALL(*discarder(), DiscardPageNodeImpl(page_node()))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(PageDiscardingHelper::GetFromGraph(graph())
+                  ->DiscardAPage(DiscardReason::URGENT)
+                  .first_discard_time.has_value());
+}
+
+TEST_F(PageDiscardingHelperTest, SgGuardedLargestAcceptsExactThreshold) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitFromCommandLine("SgGuardedLargestTabDiscard", "");
+  page_node()->SetLoadingState(PageNode::LoadingState::kLoadedIdle);
+  process_node()->set_resident_set(base::MiB(64));
+  auto other_process = CreateNode<ProcessNodeImpl>();
+  auto other_page = CreateNode<PageNodeImpl>();
+  auto other_frame =
+      CreateFrameNodeAutoId(other_process.get(), other_page.get());
+  testing::MakePageNodeDiscardable(other_page.get(), task_env());
+  other_page->SetLoadingState(PageNode::LoadingState::kLoadedIdle);
+  other_process->set_resident_set(base::MiB(128));
+
+  other_page->SetIsVisible(true);
+  AdvanceClock(base::Minutes(30));
+  other_page->SetIsVisible(false);
+  AdvanceClock(base::Minutes(30));
+
+  EXPECT_CALL(*discarder(), DiscardPageNodeImpl(page_node())).Times(0);
+  EXPECT_CALL(*discarder(), DiscardPageNodeImpl(other_page.get()))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(PageDiscardingHelper::GetFromGraph(graph())
+                  ->DiscardAPage(DiscardReason::URGENT)
+                  .first_discard_time.has_value());
+}
+
+TEST_F(PageDiscardingHelperTest, SgGuardedLargestSkipsVisibleProtectedPage) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitFromCommandLine("SgGuardedLargestTabDiscard", "");
+  page_node()->SetLoadingState(PageNode::LoadingState::kLoadedIdle);
+  page_node()->SetIsVisible(true);
+  process_node()->set_resident_set(base::MiB(512));
+
+  EXPECT_CALL(*discarder(), DiscardPageNodeImpl(page_node())).Times(0);
+  EXPECT_FALSE(PageDiscardingHelper::GetFromGraph(graph())
+                   ->DiscardMultiplePages(
+                       memory_pressure::ReclaimTarget(base::MiB(1)),
+                       /*discard_protected_tabs=*/true, DiscardReason::URGENT)
+                   .has_value());
+}
+
+TEST_F(PageDiscardingHelperTest, SgGuardedLargestDisabledPreservesLegacyChoice) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitFromCommandLine("", "SgGuardedLargestTabDiscard");
+  page_node()->SetLoadingState(PageNode::LoadingState::kLoadedIdle);
+  process_node()->set_resident_set(base::MiB(32));
+  auto other_process = CreateNode<ProcessNodeImpl>();
+  auto other_page = CreateNode<PageNodeImpl>();
+  auto other_frame =
+      CreateFrameNodeAutoId(other_process.get(), other_page.get());
+  testing::MakePageNodeDiscardable(other_page.get(), task_env());
+  other_page->SetLoadingState(PageNode::LoadingState::kLoadedIdle);
+  other_process->set_resident_set(base::MiB(512));
+
+  other_page->SetIsVisible(true);
+  AdvanceClock(base::Minutes(30));
+  other_page->SetIsVisible(false);
+  AdvanceClock(base::Minutes(30));
+
+  EXPECT_CALL(*discarder(), DiscardPageNodeImpl(other_page.get())).Times(0);
+  EXPECT_CALL(*discarder(), DiscardPageNodeImpl(page_node()))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(PageDiscardingHelper::GetFromGraph(graph())
+                  ->DiscardAPage(DiscardReason::URGENT)
+                  .first_discard_time.has_value());
+}
+
+
 TEST_F(PageDiscardingHelperTest, DiscardAPageTwoCandidatesFirstFails) {
   auto process_node2 = CreateNode<performance_manager::ProcessNodeImpl>();
   auto page_node2 = CreateNode<performance_manager::PageNodeImpl>();
